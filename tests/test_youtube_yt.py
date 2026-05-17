@@ -536,6 +536,271 @@ class TestYtdlpSSHRouting(unittest.TestCase):
         self.assertIn("--ignore-config", cmd[5])
         self.assertIn("--no-cookies-from-browser", cmd[5])
 
+    def test_search_ssh_failure_surfaces_error_not_empty_results(self):
+        """SSH connection failures surface as an error, not silent '0 results'.
+
+        Regression test for the silent-failure bug flagged by Greptile on
+        PR #376: run_with_timeout doesn't raise on a non-zero exit, so a
+        failed SSH (connection refused, auth rejected, yt-dlp missing on
+        remote) yields stdout="" with stderr populated. Before this fix
+        the empty stdout branch swallowed it as a legitimate "0 results"
+        and discarded stderr entirely.
+        """
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        from lib.subproc import SubprocResult
+        fake_result = SubprocResult(
+            returncode=255,
+            stdout="",
+            stderr="ssh: connect to host macmini port 22: Connection refused\n",
+        )
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result):
+            out = youtube_yt.search_youtube("test", "2026-02-01", "2026-03-01")
+        self.assertEqual(out["items"], [])
+        self.assertIn("error", out, "SSH failure must populate the error field")
+        self.assertIn("macmini", out["error"])
+        self.assertIn("Connection refused", out["error"])
+
+    def test_search_ssh_yt_dlp_missing_on_remote_surfaces_error(self):
+        """yt-dlp missing on the remote host (rc=127) surfaces as an error."""
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        from lib.subproc import SubprocResult
+        fake_result = SubprocResult(
+            returncode=127,
+            stdout="",
+            stderr="bash: line 1: yt-dlp: command not found\n",
+        )
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result):
+            out = youtube_yt.search_youtube("test", "2026-02-01", "2026-03-01")
+        self.assertEqual(out["items"], [])
+        self.assertIn("error", out)
+        self.assertIn("macmini", out["error"])
+        self.assertIn("command not found", out["error"])
+
+    def test_search_ssh_success_with_empty_results_does_not_synthesize_error(self):
+        """A successful SSH call (rc=0) with empty output is still '0 results', not an error.
+
+        Distinguishes genuine empty search results (yt-dlp ran fine, found
+        nothing) from SSH/transport failures. Only the latter should populate
+        the error field.
+        """
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        from lib.subproc import SubprocResult
+        fake_result = SubprocResult(returncode=0, stdout="", stderr="")
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result):
+            out = youtube_yt.search_youtube("test", "2026-02-01", "2026-03-01")
+        self.assertEqual(out["items"], [])
+        self.assertNotIn(
+            "error", out,
+            "rc=0 with empty stdout should NOT synthesize an SSH error",
+        )
+
+    def test_search_local_nonzero_does_not_synthesize_ssh_error(self):
+        """Without SSH routing, a non-zero exit + empty stdout stays as '0 results'.
+
+        The error-surfacing branch is gated on ssh_host being set. Local
+        yt-dlp non-zero exits keep the original "0 results" behavior to avoid
+        a behavior change for users not on SSH routing. The assertion is
+        narrow on purpose — we only want to confirm the new SSH-error
+        message isn't synthesized; the upstream "yt-dlp not installed"
+        early-return error (which fires on CI where yt-dlp is genuinely
+        absent) is unrelated and acceptable here.
+        """
+        # No env var set in setUp; mock yt-dlp as installed locally so we
+        # actually reach the empty-stdout branch (CI runners don't have
+        # yt-dlp on PATH and would short-circuit before run_with_timeout).
+        from lib.subproc import SubprocResult
+        fake_result = SubprocResult(
+            returncode=1,
+            stdout="",
+            stderr="some local yt-dlp warning\n",
+        )
+        with mock.patch.object(youtube_yt, "is_ytdlp_installed",
+                               return_value=True), \
+             mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result):
+            out = youtube_yt.search_youtube("test", "2026-02-01", "2026-03-01")
+        self.assertEqual(out["items"], [])
+        # The error-surfacing branch must NOT have fired — no SSH-related
+        # error string should appear in the output.
+        self.assertNotIn(
+            "SSH routing",
+            out.get("error", ""),
+            "Local non-zero exit should not synthesize an SSH-routing error",
+        )
+
+
+class TestTranscriptSSHRouting(unittest.TestCase):
+    """LAST30DAYS_YOUTUBE_SSH_HOST routes yt-dlp transcript fetches through SSH.
+
+    Search routing landed in #376; this class covers the transcript path
+    using the remote-mktemp + cat helper. Without these tests, the
+    fetch_transcript dispatch would silently regress to HTTP fallback on
+    every refactor (which is the bug this PR fixes — HTTP fallback fails
+    on datacenter VPS where the entire bot-wall problem started).
+    """
+
+    def setUp(self):
+        self._saved_env = os.environ.pop("LAST30DAYS_YOUTUBE_SSH_HOST", None)
+
+    def tearDown(self):
+        os.environ.pop("LAST30DAYS_YOUTUBE_SSH_HOST", None)
+        if self._saved_env is not None:
+            os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = self._saved_env
+
+    def test_ssh_helper_invokes_remote_mktemp_pipeline(self):
+        """The SSH helper sends mktemp + yt-dlp + cat + cleanup to the remote host."""
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        from lib.subproc import SubprocResult
+        fake_vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:00.000 --> 00:00:02.000\nhi\n"
+        fake_result = SubprocResult(returncode=0, stdout=fake_vtt, stderr="")
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result) as run_mock:
+            out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid1", "macmini")
+        self.assertEqual(out, fake_vtt)
+        cmd = run_mock.call_args.args[0]
+        # ssh -o BatchMode=yes -- <host> <remote-script>
+        self.assertEqual(cmd[0], "ssh")
+        self.assertEqual(cmd[1], "-o")
+        self.assertEqual(cmd[2], "BatchMode=yes")
+        self.assertEqual(cmd[3], "--")
+        self.assertEqual(cmd[4], "macmini")
+        remote_script = cmd[5]
+        # The remote pipeline must do all of these:
+        self.assertIn("mktemp -d", remote_script)
+        self.assertIn("yt-dlp", remote_script)
+        self.assertIn("--write-auto-subs", remote_script)
+        # /dev/null redirect is non-negotiable — without it the yt-dlp
+        # extractor log lines corrupt the captured VTT.
+        self.assertIn(">/dev/null 2>&1", remote_script)
+        self.assertIn("cat", remote_script)
+        self.assertIn("rm -rf", remote_script)
+        # Use `find` not `ls` — `ls "$TMPD"/*.vtt` exits 1 on no match,
+        # and on a remote shell with `pipefail` set that trips `set -e`
+        # before cleanup runs, leaking the tempdir. `find` exits 0 on
+        # no match. Regression guard for greptile review on PR #422.
+        self.assertIn("find ", remote_script)
+        self.assertNotIn(
+            'ls "$TMPD"', remote_script,
+            "Don't use `ls`/glob to detect VTT — exits 1 on no match and "
+            "leaks the tempdir under pipefail. Use `find` instead.",
+        )
+        # The video URL must be shell-quoted to survive the remote shell.
+        self.assertIn("'https://www.youtube.com/watch?v=vid1'", remote_script)
+
+    def test_ssh_helper_returns_none_when_stdout_not_webvtt(self):
+        """A successful SSH call with non-VTT stdout returns None (no captions)."""
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        from lib.subproc import SubprocResult
+        # rc=0 but no VTT in stdout — captions just don't exist for this video
+        fake_result = SubprocResult(returncode=0, stdout="", stderr="")
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result):
+            out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid2", "macmini")
+        self.assertIsNone(out)
+
+    def test_ssh_helper_returns_none_on_ssh_failure(self):
+        """SSH connection failures return None so the caller can fall back."""
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        from lib.subproc import SubprocResult
+        fake_result = SubprocResult(
+            returncode=255,
+            stdout="",
+            stderr="ssh: connect to host macmini port 22: Connection refused\n",
+        )
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               return_value=fake_result):
+            out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid3", "macmini")
+        self.assertIsNone(out)
+
+    def test_ssh_helper_rejects_invalid_host_alias_defense_in_depth(self):
+        """Even if a bad host slips past the caller, the helper rejects it."""
+        # Caller validates too, but defense-in-depth means the helper
+        # also matches against _SSH_HOST_ALIAS_RE before issuing ssh.
+        out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid4", "-oProxyCommand=evil")
+        self.assertIsNone(out)
+        out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid5", "host;rm -rf /")
+        self.assertIsNone(out)
+
+    def test_ssh_helper_handles_timeout(self):
+        """SubprocTimeout returns None, doesn't raise."""
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               side_effect=youtube_yt.subproc.SubprocTimeout("test")):
+            out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid6", "macmini")
+        self.assertIsNone(out)
+
+    def test_ssh_helper_handles_missing_ssh_executable(self):
+        """FileNotFoundError (ssh not on PATH) returns None, doesn't raise."""
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        with mock.patch.object(youtube_yt.subproc, "run_with_timeout",
+                               side_effect=FileNotFoundError("ssh")):
+            out = youtube_yt._fetch_transcript_ytdlp_via_ssh("vid7", "macmini")
+        self.assertIsNone(out)
+
+    def test_fetch_transcript_uses_ssh_helper_when_routing_on(self):
+        """fetch_transcript dispatches to _fetch_transcript_ytdlp_via_ssh when SSH is on.
+
+        Before this PR, fetch_transcript fell back to HTTP when SSH routing
+        was on (with the comment "works fine from datacenter IPs"). That
+        was wrong on datacenter VPS — the HTTP transcript endpoint is also
+        IP-walled. This test verifies the dispatch now prefers the SSH path.
+        """
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        fake_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello there friends\n"
+        with mock.patch.object(youtube_yt, "is_ytdlp_installed", return_value=True), \
+             mock.patch.object(youtube_yt, "_fetch_transcript_ytdlp_via_ssh",
+                               return_value=fake_vtt) as ssh_mock, \
+             mock.patch.object(youtube_yt, "_fetch_transcript_ytdlp") as local_mock, \
+             mock.patch.object(youtube_yt, "_fetch_transcript_direct") as direct_mock:
+            result = youtube_yt.fetch_transcript("vidX", "/tmp/test")
+        ssh_mock.assert_called_once_with("vidX", "macmini")
+        local_mock.assert_not_called()
+        direct_mock.assert_not_called()
+        self.assertIn("hello there friends", result)
+
+    def test_fetch_transcript_falls_back_to_http_when_ssh_returns_none(self):
+        """If the SSH transcript fetch returns None, HTTP fallback still runs.
+
+        Belt and suspenders: even though SSH is the preferred path on
+        datacenter VPS, some videos won't have auto-captions or yt-dlp
+        will fail on them. The HTTP fallback is the last chance and
+        sometimes works (it's just unreliable enough that it can't be the
+        primary path when SSH routing is configured).
+        """
+        os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = "macmini"
+        http_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhttp fallback content\n"
+        with mock.patch.object(youtube_yt, "is_ytdlp_installed", return_value=True), \
+             mock.patch.object(youtube_yt, "_fetch_transcript_ytdlp_via_ssh",
+                               return_value=None) as ssh_mock, \
+             mock.patch.object(youtube_yt, "_fetch_transcript_direct",
+                               return_value=http_vtt) as direct_mock:
+            result = youtube_yt.fetch_transcript("vidY", "/tmp/test")
+        ssh_mock.assert_called_once()
+        direct_mock.assert_called_once()
+        self.assertIn("http fallback content", result)
+
+    def test_fetch_transcript_local_path_unchanged_when_ssh_unset(self):
+        """Without SSH routing, local yt-dlp + HTTP fallback path is unchanged.
+
+        Regression guard for users not on SSH routing — the new dispatch
+        branch must not perturb their behavior.
+        """
+        # No env var set in setUp
+        fake_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nlocal yt-dlp output\n"
+        with mock.patch.object(youtube_yt, "is_ytdlp_installed", return_value=True), \
+             mock.patch.object(youtube_yt, "_fetch_transcript_ytdlp_via_ssh") as ssh_mock, \
+             mock.patch.object(youtube_yt, "_fetch_transcript_ytdlp",
+                               return_value=fake_vtt) as local_mock, \
+             mock.patch.object(youtube_yt, "_fetch_transcript_direct") as direct_mock:
+            result = youtube_yt.fetch_transcript("vidZ", "/tmp/test")
+        ssh_mock.assert_not_called()
+        local_mock.assert_called_once_with("vidZ", "/tmp/test")
+        direct_mock.assert_not_called()
+        self.assertIn("local yt-dlp output", result)
+
 
 if __name__ == "__main__":
     unittest.main()
